@@ -23,7 +23,7 @@ Every read has a max age (`--max-age <seconds>`, with a default for each command
 
 1. **Cache hit:** if the cached value is younger than the max age, `ghp` returns it with no GitHub request.
 2. **Refresh lease:** otherwise the process tries to take the refresh lease for that kind of read. Only one process holds the lease at a time.
-3. **Batched refresh:** the lease holder fetches the keys it was asked for. It also fetches every key that any process asked for in the last 10 minutes and that is past half its max age. Pull requests go about 30 to a GraphQL query.
+3. **Batched refresh:** the lease holder fetches the keys it was asked for. It also fetches every key that any process asked for in the last 10 minutes and that is past half its max age. Pull request statuses go 4 to a GraphQL query, with up to 4 queries in flight at once, because GitHub abandons a query that runs longer than about 10 seconds. A search reads its page first, then its rows' reviews and checks the same way.
 4. **Waiting:** processes without the lease wait for the refresh and then read its results.
 5. **Max age 0:** returns only data from a request sent after the call started. Use it right after a mutation, such as a push or merge. Concurrent callers still share one request.
 6. **Failures:** a failed fetch keeps the last good value. Readers get it back with `stale: true` and the error.

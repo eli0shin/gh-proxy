@@ -88,6 +88,17 @@ describe('pr status', () => {
     expect(queries[0]?.aliases).toBe(3);
   });
 
+  test('splits many pull requests into small queries sent in parallel', async () => {
+    const numbers = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+    for (const number of numbers) fake.prs.set(String(number), pullRequest(number));
+    fake.delayMs = 200;
+    const { json } = await ghp('pr', 'status', ...numbers.map((number) => `acme/widgets#${number}`));
+    expect(json.map((result: { value: { number: number } }) => result.value.number)).toEqual(numbers);
+    const queries = fake.requests.filter((request) => request.operation === 'GhpPrStatus');
+    expect(queries.map((query) => query.aliases).sort()).toEqual([1, 4, 4]);
+    expect(fake.maxConcurrent).toBe(3);
+  });
+
   test('reports a missing pull request per target', async () => {
     const { code, json } = await ghp('pr', 'status', 'acme/widgets#1', 'acme/widgets#404');
     expect(code).toBe(3);
@@ -166,6 +177,21 @@ describe('runs', () => {
 });
 
 describe('search', () => {
+  test("reads a page's rows' reviews and checks in small parallel queries", async () => {
+    const numbers = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+    fake.searchResults = numbers;
+    fake.delayMs = 200;
+    const { json } = await ghp('search', 'is:pr review-requested:@me');
+    expect(json.error).toBeNull();
+    expect(json.value.nodes.map((node: { number: number }) => node.number)).toEqual(numbers);
+    expect(json.value.nodes[8]).toMatchObject({ number: 9, reviews: [], statusCheckRollup: [{ name: 'test', workflowName: 'CI' }] });
+    expect(json.value.nodes[0]).not.toHaveProperty('id');
+    expect(fake.count('GhpSearch')).toBe(1);
+    const rows = fake.requests.filter((request) => request.operation === 'GhpSearchRows');
+    expect(rows.map((query) => query.aliases).sort()).toEqual([1, 4, 4]);
+    expect(fake.maxConcurrent).toBe(3);
+  });
+
   test('falls back to a query without Stacks on hosts that lack them', async () => {
     fake.noStacks = true;
     const first = await ghp('search', 'is:pr review-requested:@me');
