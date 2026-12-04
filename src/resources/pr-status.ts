@@ -1,6 +1,6 @@
 import { aggregateChecks, CHECK_CONTEXT_FIELDS, type Check, type CheckContext } from '../checks.ts';
 import type { FetchContext, FetchItem, FetchOutcome, ResourceClass } from '../engine.ts';
-import { runBatched, runQuery, type AliasOutcome } from '../graphql.ts';
+import { CONCURRENT_QUERIES, PULL_REQUESTS_PER_QUERY, runBatched, runQuery, type AliasOutcome } from '../graphql.ts';
 import { pullRequestUrl, repositoryKey, type PullRequestTarget } from '../targets.ts';
 import { actor, type Actor, type RawActor } from './actors.ts';
 
@@ -49,7 +49,6 @@ export type ReviewActivity = Activity & { readonly state: string };
 export type ReviewCommentActivity = Activity & { readonly reviewId: string | null };
 
 const REVIEW_COMMENTS_MAX_AGE_MS = 15 * 60_000;
-const CHUNK_SIZE = 30;
 
 const STATUS_FRAGMENT = `
 fragment GhpPrStatus on PullRequest {
@@ -135,7 +134,12 @@ export const prStatus: ResourceClass<PullRequestTarget> = {
       context.client,
       'pr-status',
       batch.map((item) => repositorySelection(item.params, 'pullRequest(number: $number) { ...GhpPrStatus }')),
-      { fragments: STATUS_FRAGMENT, chunkSize: CHUNK_SIZE, heartbeat: context.heartbeat },
+      {
+        fragments: STATUS_FRAGMENT,
+        chunkSize: PULL_REQUESTS_PER_QUERY,
+        concurrency: CONCURRENT_QUERIES,
+        heartbeat: context.heartbeat,
+      },
     );
 
     const statuses: { item: FetchItem<PullRequestTarget>; raw: RawStatus }[] = [];
@@ -252,7 +256,7 @@ async function fetchReviewComments(
       ...repositorySelection(item.target, `pullRequest(number: $number) { ${REVIEW_THREADS_FIELDS} }`),
       variables: { ...repositorySelection(item.target, '').variables, after: ['String', null] as const },
     })),
-    { chunkSize: 10, heartbeat: context.heartbeat },
+    { chunkSize: 10, concurrency: CONCURRENT_QUERIES, heartbeat: context.heartbeat },
   );
   for (const [index, item] of items.entries()) {
     const outcome = pullRequestFrom(firstPages[index] as AliasOutcome);

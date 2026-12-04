@@ -11,57 +11,89 @@ export type BatchSelection = {
 
 export type AliasOutcome = { readonly ok: true; readonly data: unknown } | { readonly ok: false; readonly error: string };
 
-// Runs one aliased GraphQL query per chunk of selections. Every query asks
+// GitHub abandons a GraphQL query after about 10 seconds with a 502 or 504,
+// and a query's time grows with the pull requests in it: one with 16 pull
+// requests' checks and reviews takes 5 to 11 seconds. Chunks of 4, sent 4 at
+// a time, take about 2 seconds in all. Each query costs 1 point either way.
+export const PULL_REQUESTS_PER_QUERY = 4;
+export const CONCURRENT_QUERIES = 4;
+
+// Runs one aliased GraphQL query per chunk of selections, up to `concurrency`
+// at once, and returns one outcome per selection, in order. Every query asks
 // for its rate limit cost, which GitHub reports at no extra cost.
 export async function runBatched(
   client: GitHubClient,
   operation: string,
   selections: readonly BatchSelection[],
-  options: { readonly fragments?: string; readonly chunkSize: number; readonly heartbeat?: () => void },
+  options: {
+    readonly fragments?: string;
+    readonly chunkSize: number;
+    readonly concurrency?: number;
+    readonly heartbeat?: () => void;
+  },
+): Promise<AliasOutcome[]> {
+  const chunks: BatchSelection[][] = [];
+  for (let offset = 0; offset < selections.length; offset += options.chunkSize) {
+    chunks.push(selections.slice(offset, offset + options.chunkSize));
+  }
+  const results: AliasOutcome[][] = [];
+  let next = 0;
+  const worker = async () => {
+    while (next < chunks.length) {
+      const index = next++;
+      results[index] = await runChunk(client, operation, chunks[index] as BatchSelection[], options.fragments);
+      options.heartbeat?.();
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(options.concurrency ?? 1, chunks.length) }, worker));
+  return results.flat();
+}
+
+async function runChunk(
+  client: GitHubClient,
+  operation: string,
+  chunk: readonly BatchSelection[],
+  fragments: string | undefined,
 ): Promise<AliasOutcome[]> {
   const outcomes: AliasOutcome[] = [];
-  for (let offset = 0; offset < selections.length; offset += options.chunkSize) {
-    const chunk = selections.slice(offset, offset + options.chunkSize);
-    const definitions: string[] = [];
-    const fields: string[] = [];
-    const variables: Record<string, unknown> = {};
-    chunk.forEach((selection, index) => {
-      const alias = `a${index}`;
-      let field = selection.field;
-      for (const [suffix, [type, value]] of Object.entries(selection.variables)) {
-        const variable = `${alias}_${suffix}`;
-        definitions.push(`$${variable}: ${type}`);
-        variables[variable] = value;
-        field = field.replace(new RegExp(`\\$${suffix}\\b`, 'g'), `$${variable}`);
-      }
-      fields.push(`${alias}: ${field}`);
-    });
-    const query = `query ${operationName(operation)}${definitions.length > 0 ? `(${definitions.join(', ')})` : ''} {
+  const definitions: string[] = [];
+  const fields: string[] = [];
+  const variables: Record<string, unknown> = {};
+  chunk.forEach((selection, index) => {
+    const alias = `a${index}`;
+    let field = selection.field;
+    for (const [suffix, [type, value]] of Object.entries(selection.variables)) {
+      const variable = `${alias}_${suffix}`;
+      definitions.push(`$${variable}: ${type}`);
+      variables[variable] = value;
+      field = field.replace(new RegExp(`\\$${suffix}\\b`, 'g'), `$${variable}`);
+    }
+    fields.push(`${alias}: ${field}`);
+  });
+  const query = `query ${operationName(operation)}${definitions.length > 0 ? `(${definitions.join(', ')})` : ''} {
   rateLimit { cost remaining resetAt }
   ${fields.join('\n  ')}
 }
-${options.fragments ?? ''}`;
-    try {
-      const response = await client.graphql(operation, query, variables, chunk.length);
-      chunk.forEach((_, index) => {
-        const alias = `a${index}`;
-        const error = response.errors.find((candidate) => errorAlias(candidate) === alias);
-        const data = response.data?.[alias];
-        if (error && (data === null || data === undefined || isNotFound(error))) {
-          outcomes.push({ ok: false, error: errorMessage(error) });
-        } else if (data === undefined) {
-          // A query that fails validation has no data at all.
-          const first = response.errors[0];
-          outcomes.push({ ok: false, error: first ? errorMessage(first) : 'GitHub returned no data' });
-        } else {
-          outcomes.push({ ok: true, data });
-        }
-      });
-    } catch (error) {
-      const message = describeError(error);
-      for (const _ of chunk) outcomes.push({ ok: false, error: message });
-    }
-    options.heartbeat?.();
+${fragments ?? ''}`;
+  try {
+    const response = await client.graphql(operation, query, variables, chunk.length);
+    chunk.forEach((_, index) => {
+      const alias = `a${index}`;
+      const error = response.errors.find((candidate) => errorAlias(candidate) === alias);
+      const data = response.data?.[alias];
+      if (error && (data === null || data === undefined || isNotFound(error))) {
+        outcomes.push({ ok: false, error: errorMessage(error) });
+      } else if (data === undefined) {
+        // A query that fails validation has no data at all.
+        const first = response.errors[0];
+        outcomes.push({ ok: false, error: first ? errorMessage(first) : 'GitHub returned no data' });
+      } else {
+        outcomes.push({ ok: true, data });
+      }
+    });
+  } catch (error) {
+    const message = describeError(error);
+    for (const _ of chunk) outcomes.push({ ok: false, error: message });
   }
   return outcomes;
 }

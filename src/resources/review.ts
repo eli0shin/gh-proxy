@@ -1,7 +1,14 @@
 import { CHECK_CONTEXT_FIELDS, rollupEntries, type CheckContext } from '../checks.ts';
 import type { FetchOutcome, ResourceClass } from '../engine.ts';
 import { describeError } from '../engine.ts';
-import { remainingNodes, runBatched, type AliasOutcome, type Connection } from '../graphql.ts';
+import {
+  CONCURRENT_QUERIES,
+  PULL_REQUESTS_PER_QUERY,
+  remainingNodes,
+  runBatched,
+  type AliasOutcome,
+  type Connection,
+} from '../graphql.ts';
 import { repositoryKey, type PullRequestTarget } from '../targets.ts';
 import { repositorySelection } from './pr-status.ts';
 
@@ -17,15 +24,16 @@ export type SearchPage = {
 
 const REVIEW_FIELDS = 'id author { login } authorAssociation body submittedAt state commit { oid }';
 
+// The page itself carries only each row's cheap fields. Each row's reviews
+// and checks are read by node id in small parallel queries, because one
+// query with a whole page of them takes longer than GitHub allows.
 const searchNodeFields = (withStacks: boolean) => `
   ... on PullRequest {
-    number title author { login } isDraft state createdAt updatedAt url
+    id number title author { login } isDraft state createdAt updatedAt url
     repository { nameWithOwner }
     labels(first: 100) { nodes { name } }
     comments { totalCount }
-    additions deletions changedFiles reviewDecision
-    reviews(last: 100) { nodes { ${REVIEW_FIELDS} } }
-    commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { nodes { ${CHECK_CONTEXT_FIELDS} } } } } } }${
+    additions deletions changedFiles reviewDecision${
       withStacks
         ? `
     stack { number size entries(first: 100) { nodes { pullRequest { url headRefName } } } }
@@ -33,6 +41,18 @@ const searchNodeFields = (withStacks: boolean) => `
         : ''
     }
   }`;
+
+const ROW_ACTIVITY_FIELDS = `
+  ... on PullRequest {
+    reviews(last: 100) { nodes { ${REVIEW_FIELDS} } }
+    commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { nodes { ${CHECK_CONTEXT_FIELDS} } } } } } }
+  }`;
+
+type RawPage = { nodes: (Record<string, unknown> | null)[]; pageInfo: SearchPage['pageInfo'] };
+type RowActivity = {
+  commits: Connection<{ commit: { statusCheckRollup: { contexts: Connection<CheckContext> } | null } }>;
+  reviews: Connection<Record<string, unknown>>;
+};
 
 // GitHub Enterprise Server does not have native Stacks yet.
 const MISSING_STACK_FIELDS = /Field 'stack(Entry)?' doesn't exist on type 'PullRequest'/;
@@ -58,7 +78,7 @@ export const search: ResourceClass<SearchParams> = {
             pageInfo { hasNextPage endCursor }
           }`,
         })),
-        { chunkSize: 4, heartbeat: context.heartbeat },
+        { chunkSize: 4, concurrency: CONCURRENT_QUERIES, heartbeat: context.heartbeat },
       );
     let withStacks = !knownWithoutStacks;
     let outcomes = await run(withStacks);
@@ -67,38 +87,50 @@ export const search: ResourceClass<SearchParams> = {
       withStacks = false;
       outcomes = await run(false);
     }
+
+    const pages = outcomes.map((outcome) => (outcome.ok ? pullRequestRows(outcome.data as RawPage) : null));
+    const ids = [...new Set(pages.flatMap((page) => page?.rows.map((row) => row.id as string) ?? []))];
+    const activityOutcomes = await runBatched(
+      context.client,
+      'search-rows',
+      ids.map((id) => ({ variables: { id: ['ID!', id] as const }, field: `node(id: $id) { ${ROW_ACTIVITY_FIELDS} }` })),
+      { chunkSize: PULL_REQUESTS_PER_QUERY, concurrency: CONCURRENT_QUERIES, heartbeat: context.heartbeat },
+    );
+    const activity = new Map(ids.map((id, index) => [id, activityOutcomes[index] as AliasOutcome]));
+
     return new Map(
       batch.map((item, index): [string, FetchOutcome] => {
         const outcome = outcomes[index] as AliasOutcome;
         if (!outcome.ok) return [item.key, outcome];
-        const page = outcome.data as { nodes: (Record<string, unknown> | null)[]; pageInfo: SearchPage['pageInfo'] };
-        return [
-          item.key,
-          {
-            ok: true,
-            value: {
-              nodes: page.nodes.flatMap((node) => (node && 'number' in node ? [searchNode(node)] : [])),
-              pageInfo: page.pageInfo,
-              stacks: withStacks,
-            } satisfies SearchPage,
-          },
-        ];
+        const page = pages[index] as NonNullable<(typeof pages)[number]>;
+        const nodes: Record<string, unknown>[] = [];
+        for (const row of page.rows) {
+          const rowActivity = activity.get(row.id as string) as AliasOutcome;
+          if (!rowActivity.ok) return [item.key, rowActivity];
+          if (!rowActivity.data) return [item.key, { ok: false, error: `not found: pull request ${String(row.url)}` }];
+          nodes.push(searchNode(row, rowActivity.data as RowActivity));
+        }
+        return [item.key, { ok: true, value: { nodes, pageInfo: page.pageInfo, stacks: withStacks } satisfies SearchPage }];
       }),
     );
   },
 };
 
-function searchNode(node: Record<string, unknown>): Record<string, unknown> {
-  const { commits, reviews, reviewDecision, ...rest } = node as {
-    commits: Connection<{ commit: { statusCheckRollup: { contexts: Connection<CheckContext> } | null } }>;
-    reviews: Connection<Record<string, unknown>>;
-    reviewDecision: string | null;
-  } & Record<string, unknown>;
+// A search page's pull requests; other results, such as issues, are dropped.
+function pullRequestRows(page: RawPage): { rows: Record<string, unknown>[]; pageInfo: SearchPage['pageInfo'] } {
+  return {
+    rows: page.nodes.filter((node): node is Record<string, unknown> => node !== null && 'number' in node),
+    pageInfo: page.pageInfo,
+  };
+}
+
+function searchNode(row: Record<string, unknown>, activity: RowActivity): Record<string, unknown> {
+  const { id: _id, reviewDecision, ...rest } = row as { id: string; reviewDecision: string | null } & Record<string, unknown>;
   return {
     ...rest,
     reviewDecision: reviewDecision ?? '',
-    reviews: reviews.nodes.filter((review) => review !== null).map(ghReview),
-    statusCheckRollup: rollupEntries(contextsOf(commits)),
+    reviews: activity.reviews.nodes.filter((review) => review !== null).map(ghReview),
+    statusCheckRollup: rollupEntries(contextsOf(activity.commits)),
   };
 }
 
@@ -153,7 +185,7 @@ export const pullRequestDetails: ResourceClass<PullRequestTarget> = {
       context.client,
       'pr-details',
       batch.map((item) => repositorySelection(item.params, `pullRequest(number: $number) { ${DETAILS_FIELDS} }`)),
-      { chunkSize: 5, heartbeat: context.heartbeat },
+      { chunkSize: 5, concurrency: CONCURRENT_QUERIES, heartbeat: context.heartbeat },
     );
     const results = new Map<string, FetchOutcome>();
     for (const [index, item] of batch.entries()) {
